@@ -71,7 +71,7 @@ jobs:
 
       - name: Sync kernel sources with repo
         run: |
-          repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1-2025-07 --depth=1
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1-2025-06 --depth=1
           repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
       - name: Setup fragment
