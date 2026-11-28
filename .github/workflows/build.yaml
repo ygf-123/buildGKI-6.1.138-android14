@@ -2,10 +2,20 @@ name: buildGKI
 on:
   workflow_dispatch:
     inputs:
+      kernel_branch:
+        description: 'GKI manifest branch (must match your firmware kernel version)'
+        type: string
+        default: 'common-android14-6.1-2025-06'
+
       remove_abi_gki_protected_exports:
-        description: 'Remove abi_gki_protected_exports_* files'
+        description: 'Remove abi_gki_protected_exports_* (LEAVE FALSE - trimming breaks vendor modules!)'
         type: boolean
-        default: true
+        default: false
+
+      target_kernel_version:
+        description: 'Firmware stock kernel version to match (used to auto-pick the GKI branch)'
+        type: string
+        default: '6.1.157'
 
       lto:
         description: 'Enable LTO (Link Time Optimization)'
@@ -34,7 +44,7 @@ on:
           - '001.GKI-below-6.12-fix_sysvipc_kabi_1_2_3.patch'
           - '001.GKI-below-6.12-fix_sysvipc_kabi_3_4_5.patch'
           - '001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch'
-    
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -58,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libtinfo5 || sudo apt-get install -y libtinfo6 || true
-      
+
       - name: Configure git identity
         run: |
             git config --global user.name "github-actions[bot]"
@@ -69,10 +79,86 @@ jobs:
             sudo curl -sS https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
             sudo chmod a+x /usr/local/bin/repo
 
+      - name: Resolve GKI branch (auto-match kernel version)
+        id: branch
+        shell: python
+        run: |
+          import os, re, subprocess, urllib.request, base64
+
+          REQ    = "${{ inputs.kernel_branch }}".strip()
+          TARGET = "${{ inputs.target_kernel_version }}".strip()
+          MAN = "https://android.googlesource.com/kernel/manifest"
+          COM = "https://android.googlesource.com/kernel/common"
+
+          def sh(cmd):
+              return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
+
+          out = sh(f'git ls-remote --heads "{MAN}" "refs/heads/common-android14-6.1-*"')
+          branches = sorted({l.split("refs/heads/")[-1].strip() for l in out.splitlines() if "refs/heads/" in l})
+          if not branches:
+              raise SystemExit("could not list branches")
+          print("=== available android14-6.1 branches ===")
+          print("\n".join(branches))
+
+          def makefile(branch, key):
+              url = f"{COM}/+/refs/heads/{branch}/Makefile?format=TEXT"
+              try:
+                  txt = base64.b64decode(urllib.request.urlopen(url, timeout=30).read()).decode()
+              except Exception:
+                  return ""
+              m = re.search(rf"^{key}\s*=\s*(\d+)", txt, re.M)
+              return m.group(1) if m else ""
+
+          print()
+          print("=== branch -> kernel version ===")
+          bv = []
+          for b in branches:
+              v = ".".join(x or "0" for x in (makefile(b, "VERSION"),
+                                             makefile(b, "PATCHLEVEL"),
+                                             makefile(b, "SUBLEVEL")))
+              print(f"  {b} -> {v}")
+              bv.append((b, v))
+
+          def ver(t):
+              p = [int(x) for x in re.findall(r"\d+", t)[:3]]
+              while len(p) < 3:
+                  p.append(0)
+              return p
+
+          t = ver(TARGET)
+          def dist(v):
+              p = ver(v)
+              return (abs(p[0]-t[0])*10000 + abs(p[1]-t[1])*100 + abs(p[2]-t[2]), p)
+
+          print()
+          print(f"=== target kernel version: {TARGET} ===")
+          if REQ and REQ in branches:
+              chosen, cver = REQ, dict(bv).get(REQ, "?")
+              print(f"using requested branch: {chosen} (version {cver})")
+          else:
+              if REQ:
+                  print(f"::warning::requested '{REQ}' not available, auto-selecting")
+              chosen, cver = min(bv, key=lambda x: dist(x[1]))
+              print(f"auto-selected: {chosen} (version {cver}, distance {dist(cver)[0]})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"branch={chosen}\n")
+              f.write(f"kernel_version={cver}\n")
+
       - name: Sync kernel sources with repo
         run: |
-          repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1-2025-06 --depth=1
+          BRANCH="${{ steps.branch.outputs.branch }}"
+          echo "=== syncing branch: $BRANCH ==="
+          repo init -u https://android.googlesource.com/kernel/manifest -b "$BRANCH" --depth=1
           repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+
+      - name: Show synced kernel version
+        working-directory: ${{ github.workspace }}/common
+        run: |
+          echo "=== resolved branch: ${{ steps.branch.outputs.branch }} ==="
+          echo "=== expected version: ${{ steps.branch.outputs.kernel_version }} ==="
+          head -6 Makefile
+          git log -1 --format='%H %ci %s' 2>/dev/null || true
 
       - name: Setup fragment
         if: ${{ inputs.kernel_configuration == true }}
@@ -117,12 +203,40 @@ jobs:
           du -sh out/
           du -sh out/dist/
 
+      # ---- export-set self check (the thing that caused the OS4 bootloop) ----
+      - name: Verify export set is NOT trimmed
+        working-directory: ${{ github.workspace }}
+        run: |
+          SM=out/dist/System.map
+          if [ ! -f "$SM" ]; then echo "::warning::System.map not found, skipping export check"; exit 0; fi
+          TOTAL=$(wc -l < "$SM")
+          EXPORTS=$(grep -c ' __kcrctab_' "$SM" || echo 0)
+          echo "System.map symbols : $TOTAL"
+          echo "exported symbols   : $EXPORTS"
+          echo ""
+          if [ "$EXPORTS" -lt 15000 ]; then
+            echo "::error::Only $EXPORTS exported symbols - the export set is TRIMMED."
+            echo "::error::Vendor modules needing LZ4_compress_default / folio_* / alloc_workqueue_attrs"
+            echo "::error::will fail to load and first-stage init will abort (bootloop)."
+            echo "::error::Re-run this workflow with remove_abi_gki_protected_exports = false."
+            exit 1
+          fi
+          echo "Export set looks healthy (>= 15000). Vendor modules should load."
+          echo ""
+          echo "=== spot-check symbols the OS4 firmware modules need ==="
+          for s in __page_file_index add_swap_extent LZ4_compress_default LZ4_decompress_safe \
+                   alloc_workqueue_attrs apply_workqueue_attrs folio_isolate_lru \
+                   mem_cgroup_iter prep_new_page register_kprobe sched_set_fifo_low \
+                   bitmap_parselist reclaim_pages folio_mapcount; do
+            if grep -q " __kcrctab_$s\$" "$SM"; then echo "  [OK]      $s"; else echo "  [MISSING] $s"; fi
+          done
+
       - name: Upload GKI kernel artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Image
           path: out/dist/Image
-            
+
       - name: Upload kernel modules
         uses: actions/upload-artifact@v4
         with:
@@ -134,13 +248,13 @@ jobs:
         with:
           name: boot.img
           path: out/dist/boot.img
-              
+
       - name: Upload vmlinux artifact
         uses: actions/upload-artifact@v4
         with:
           name: vmlinux
           path: out/dist/vmlinux
-      
+
       - name: Upload System.map artifact
         uses: actions/upload-artifact@v4
         with:
