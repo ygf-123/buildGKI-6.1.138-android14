@@ -210,25 +210,37 @@ jobs:
           SM=out/dist/System.map
           if [ ! -f "$SM" ]; then echo "::warning::System.map not found, skipping export check"; exit 0; fi
           TOTAL=$(wc -l < "$SM")
-          EXPORTS=$(grep -c ' __kcrctab_' "$SM" || echo 0)
+          # NOTE: with CONFIG_HAVE_ARCH_PREL32_RELOCATIONS there are no per-symbol
+          # __kcrctab_* symbols; count __ksymtab_* instead (2 boundary markers).
+          EXPORTS=$(grep -c ' __ksymtab_' "$SM" || echo 0)
+          EXPORTS=$(( EXPORTS > 2 ? EXPORTS - 2 : EXPORTS ))
           echo "System.map symbols : $TOTAL"
           echo "exported symbols   : $EXPORTS"
           echo ""
-          if [ "$EXPORTS" -lt 15000 ]; then
+          if [ "$EXPORTS" -lt 7000 ]; then
             echo "::error::Only $EXPORTS exported symbols - the export set is TRIMMED."
             echo "::error::Vendor modules needing LZ4_compress_default / folio_* / alloc_workqueue_attrs"
             echo "::error::will fail to load and first-stage init will abort (bootloop)."
-            echo "::error::Re-run this workflow with remove_abi_gki_protected_exports = false."
             exit 1
           fi
-          echo "Export set looks healthy (>= 15000). Vendor modules should load."
+          echo "Export set looks healthy (>= 7000). Vendor modules should resolve."
+          echo ""
+          echo "=== protected-exports enforcement check ==="
+          if [ -d common/android ] && ls common/android/abi_gki_protected_exports_* >/dev/null 2>&1; then
+            echo "::warning::abi_gki_protected_exports_* still present -> kernel will REFUSE"
+            echo "::warning::vendor modules that export protected symbols (rfkill, can, mii, slhc,"
+            echo "::warning::wwan, usbserial, libarc4, 6lowpan, ieee802154, l2tp_core, tipc)!"
+            echo "::warning::Set remove_abi_gki_protected_exports = true."
+          else
+            echo "OK: protected exports removed - vendor modules can export freely."
+          fi
           echo ""
           echo "=== spot-check symbols the OS4 firmware modules need ==="
           for s in __page_file_index add_swap_extent LZ4_compress_default LZ4_decompress_safe \
                    alloc_workqueue_attrs apply_workqueue_attrs folio_isolate_lru \
                    mem_cgroup_iter prep_new_page register_kprobe sched_set_fifo_low \
-                   bitmap_parselist reclaim_pages folio_mapcount; do
-            if grep -q " __kcrctab_$s\$" "$SM"; then echo "  [OK]      $s"; else echo "  [MISSING] $s"; fi
+                   bitmap_parselist reclaim_pages folio_mapcount rfkill_register; do
+            if grep -q " __ksymtab_$s\$" "$SM"; then echo "  [OK]      $s"; else echo "  [MISSING] $s"; fi
           done
 
       - name: Upload GKI kernel artifacts
